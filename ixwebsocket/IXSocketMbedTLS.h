@@ -30,6 +30,8 @@ namespace ix
         SocketMbedTLS(const SocketTLSOptions& tlsOptions, int fd = -1);
         ~SocketMbedTLS();
 
+        virtual PollResultType isReadyToRead(int timeoutMs) final;
+
         virtual bool accept(std::string& errMsg) final;
 
         virtual bool connect(const std::string& host,
@@ -51,13 +53,18 @@ namespace ix
         mbedtls_x509_crt _cacert;
         mbedtls_x509_crt _cert;
         mbedtls_pk_context _pkey;
+        bool _initialized;
 
         std::mutex _mutex;
         SocketTLSOptions _tlsOptions;
 
         bool init(const std::string& host, bool isClient, std::string& errMsg);
         void initMBedTLS();
+        void freeMBedTLSLocked();
         bool loadSystemCertificates(std::string& errMsg);
+
+        static int bioSend(void* ctx, const unsigned char* buf, size_t len);
+        static int bioRecv(void* ctx, unsigned char* buf, size_t len);
     };
 
 } // namespace ix

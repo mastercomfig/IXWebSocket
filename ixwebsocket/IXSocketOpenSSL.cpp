@@ -109,6 +109,19 @@ namespace ix
         SocketOpenSSL::close();
     }
 
+    PollResultType SocketOpenSSL::isReadyToRead(int timeoutMs)
+    {
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            if (_ssl_connection != nullptr && SSL_pending(_ssl_connection) > 0)
+            {
+                return PollResultType::ReadyForRead;
+            }
+        }
+
+        return Socket::isReadyToRead(timeoutMs);
+    }
+
     void SocketOpenSSL::openSSLInitialize()
     {
 #if OPENSSL_VERSION_NUMBER >= 0x10100000L

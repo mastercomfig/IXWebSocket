@@ -24,8 +24,64 @@
 
 namespace ix
 {
+    namespace
+    {
+#if MBEDTLS_VERSION_MAJOR >= 4 || (MBEDTLS_VERSION_MAJOR == 3 && MBEDTLS_VERSION_MINOR >= 6)
+        std::once_flag s_psaCryptoInitOnce;
+
+        void ensurePsaCryptoInitialized()
+        {
+            std::call_once(s_psaCryptoInitOnce, []() { psa_crypto_init(); });
+        }
+#endif
+
+        void setSocketWouldBlock()
+        {
+            errno = EWOULDBLOCK;
+#ifdef _WIN32
+            WSASetLastError(WSAEWOULDBLOCK);
+#endif
+        }
+
+        void setSocketConnReset()
+        {
+            errno = ECONNRESET;
+#ifdef _WIN32
+            WSASetLastError(WSAECONNRESET);
+#endif
+        }
+
+        bool isMbedTLSRetryableHandshakeResult(int res)
+        {
+            if (res == MBEDTLS_ERR_SSL_WANT_READ || res == MBEDTLS_ERR_SSL_WANT_WRITE)
+            {
+                return true;
+            }
+#ifdef MBEDTLS_ERR_SSL_ASYNC_IN_PROGRESS
+            if (res == MBEDTLS_ERR_SSL_ASYNC_IN_PROGRESS)
+            {
+                return true;
+            }
+#endif
+#ifdef MBEDTLS_ERR_SSL_CRYPTO_IN_PROGRESS
+            if (res == MBEDTLS_ERR_SSL_CRYPTO_IN_PROGRESS)
+            {
+                return true;
+            }
+#endif
+#ifdef MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET
+            if (res == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET)
+            {
+                return true;
+            }
+#endif
+            return false;
+        }
+    } // namespace
+
     SocketMbedTLS::SocketMbedTLS(const SocketTLSOptions& tlsOptions, int fd)
         : Socket(fd)
+        , _initialized(false)
         , _tlsOptions(tlsOptions)
     {
         initMBedTLS();
@@ -36,9 +92,37 @@ namespace ix
         SocketMbedTLS::close();
     }
 
+    void SocketMbedTLS::freeMBedTLSLocked()
+    {
+        if (!_initialized)
+        {
+            return;
+        }
+
+        mbedtls_ssl_free(&_ssl);
+        mbedtls_ssl_config_free(&_conf);
+#if MBEDTLS_VERSION_MAJOR < 4
+        mbedtls_ctr_drbg_free(&_ctr_drbg);
+        mbedtls_entropy_free(&_entropy);
+#endif
+        mbedtls_x509_crt_free(&_cacert);
+        mbedtls_x509_crt_free(&_cert);
+        mbedtls_pk_free(&_pkey);
+        _initialized = false;
+    }
+
     void SocketMbedTLS::initMBedTLS()
     {
         std::lock_guard<std::mutex> lock(_mutex);
+
+        freeMBedTLSLocked();
+
+        // Initialize the PSA Crypto API for mbedTLS 3.6+ and all 4.x releases.
+        // See: https://github.com/Mbed-TLS/mbedtls/blob/development/docs/use-psa-crypto.md
+        // Do NOT call mbedtls_psa_crypto_free() on per-socket close, as PSA state is global.
+#if MBEDTLS_VERSION_MAJOR >= 4 || (MBEDTLS_VERSION_MAJOR == 3 && MBEDTLS_VERSION_MINOR >= 6)
+        ensurePsaCryptoInitialized();
+#endif
 
         mbedtls_ssl_init(&_ssl);
         mbedtls_ssl_config_init(&_conf);
@@ -49,11 +133,126 @@ namespace ix
         mbedtls_x509_crt_init(&_cacert);
         mbedtls_x509_crt_init(&_cert);
         mbedtls_pk_init(&_pkey);
-        // Initialize the PSA Crypto API for mbedTLS 3.6+ and all 4.x releases.
-        // See: https://github.com/Mbed-TLS/mbedtls/blob/development/docs/use-psa-crypto.md
-#if MBEDTLS_VERSION_MAJOR >= 4 || (MBEDTLS_VERSION_MAJOR == 3 && MBEDTLS_VERSION_MINOR >= 6)
-        psa_crypto_init();
+        _initialized = true;
+    }
+
+    int SocketMbedTLS::bioSend(void* ctx, const unsigned char* buf, size_t len)
+    {
+        SocketMbedTLS* self = static_cast<SocketMbedTLS*>(ctx);
+        int fd = self->_sockfd.load();
+        if (fd < 0)
+        {
+            return MBEDTLS_ERR_NET_INVALID_CONTEXT;
+        }
+
+        int flags = 0;
+#ifdef MSG_NOSIGNAL
+        flags = MSG_NOSIGNAL;
 #endif
+
+        int chunk = (len > 0x7fffffffU) ? 0x7fffffff : static_cast<int>(len);
+#ifdef _WIN32
+        int ret = ::send(static_cast<SOCKET>(fd), reinterpret_cast<const char*>(buf), chunk, flags);
+#else
+        int ret = static_cast<int>(
+            ::send(fd, reinterpret_cast<const char*>(buf), static_cast<size_t>(chunk), flags));
+#endif
+        if (ret < 0)
+        {
+            int err = Socket::getErrno();
+            if (err == EWOULDBLOCK || err == EAGAIN || err == EINPROGRESS)
+            {
+                return MBEDTLS_ERR_SSL_WANT_WRITE;
+            }
+#ifdef _WIN32
+            if (err == WSAECONNRESET)
+            {
+                return MBEDTLS_ERR_NET_CONN_RESET;
+            }
+            if (err == WSAEINTR)
+            {
+                return MBEDTLS_ERR_SSL_WANT_WRITE;
+            }
+#else
+            if (err == EPIPE || err == ECONNRESET)
+            {
+                return MBEDTLS_ERR_NET_CONN_RESET;
+            }
+            if (err == EINTR)
+            {
+                return MBEDTLS_ERR_SSL_WANT_WRITE;
+            }
+#endif
+            return MBEDTLS_ERR_NET_SEND_FAILED;
+        }
+
+        return ret;
+    }
+
+    int SocketMbedTLS::bioRecv(void* ctx, unsigned char* buf, size_t len)
+    {
+        SocketMbedTLS* self = static_cast<SocketMbedTLS*>(ctx);
+        int fd = self->_sockfd.load();
+        if (fd < 0)
+        {
+            return MBEDTLS_ERR_NET_INVALID_CONTEXT;
+        }
+
+        int flags = 0;
+#ifdef MSG_NOSIGNAL
+        flags = MSG_NOSIGNAL;
+#endif
+
+        int chunk = (len > 0x7fffffffU) ? 0x7fffffff : static_cast<int>(len);
+#ifdef _WIN32
+        int ret = ::recv(static_cast<SOCKET>(fd), reinterpret_cast<char*>(buf), chunk, flags);
+#else
+        int ret = static_cast<int>(
+            ::recv(fd, reinterpret_cast<char*>(buf), static_cast<size_t>(chunk), flags));
+#endif
+        if (ret < 0)
+        {
+            int err = Socket::getErrno();
+            if (err == EWOULDBLOCK || err == EAGAIN || err == EINPROGRESS)
+            {
+                return MBEDTLS_ERR_SSL_WANT_READ;
+            }
+#ifdef _WIN32
+            if (err == WSAECONNRESET)
+            {
+                return MBEDTLS_ERR_NET_CONN_RESET;
+            }
+            if (err == WSAEINTR)
+            {
+                return MBEDTLS_ERR_SSL_WANT_READ;
+            }
+#else
+            if (err == EPIPE || err == ECONNRESET)
+            {
+                return MBEDTLS_ERR_NET_CONN_RESET;
+            }
+            if (err == EINTR)
+            {
+                return MBEDTLS_ERR_SSL_WANT_READ;
+            }
+#endif
+            return MBEDTLS_ERR_NET_RECV_FAILED;
+        }
+
+        return ret;
+    }
+
+    PollResultType SocketMbedTLS::isReadyToRead(int timeoutMs)
+    {
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            if (_initialized && mbedtls_ssl_check_pending(&_ssl) > 0)
+            {
+                return PollResultType::ReadyForRead;
+            }
+        }
+
+        return Socket::isReadyToRead(timeoutMs);
     }
 
     bool SocketMbedTLS::loadSystemCertificates(std::string& errorMsg)
@@ -110,9 +309,8 @@ namespace ix
         initMBedTLS();
         std::lock_guard<std::mutex> lock(_mutex);
 
-        const char* pers = "IXSocketMbedTLS";
-
 #if MBEDTLS_VERSION_MAJOR < 4
+        const char* pers = "IXSocketMbedTLS";
         if (mbedtls_ctr_drbg_seed(&_ctr_drbg,
                                   mbedtls_entropy_func,
                                   &_entropy,
@@ -229,14 +427,14 @@ namespace ix
             return false;
         }
 
-        mbedtls_ssl_set_bio(&_ssl, &_sockfd, mbedtls_net_send, mbedtls_net_recv, NULL);
+        mbedtls_ssl_set_bio(&_ssl, this, &SocketMbedTLS::bioSend, &SocketMbedTLS::bioRecv, NULL);
 
         int res;
         do
         {
             std::lock_guard<std::mutex> lock(_mutex);
             res = mbedtls_ssl_handshake(&_ssl);
-        } while (res == MBEDTLS_ERR_SSL_WANT_READ || res == MBEDTLS_ERR_SSL_WANT_WRITE);
+        } while (isMbedTLSRetryableHandshakeResult(res));
 
         if (res != 0)
         {
@@ -282,7 +480,7 @@ namespace ix
             return false;
         }
 
-        mbedtls_ssl_set_bio(&_ssl, &_sockfd, mbedtls_net_send, mbedtls_net_recv, NULL);
+        mbedtls_ssl_set_bio(&_ssl, this, &SocketMbedTLS::bioSend, &SocketMbedTLS::bioRecv, NULL);
 
         int res;
         do
@@ -298,7 +496,26 @@ namespace ix
                 close();
                 return false;
             }
-        } while (res == MBEDTLS_ERR_SSL_WANT_READ || res == MBEDTLS_ERR_SSL_WANT_WRITE);
+
+            if (res == MBEDTLS_ERR_SSL_WANT_READ)
+            {
+                if (Socket::isReadyToRead(1) == PollResultType::Error)
+                {
+                    errMsg = "Poll error during TLS handshake";
+                    close();
+                    return false;
+                }
+            }
+            else if (res == MBEDTLS_ERR_SSL_WANT_WRITE)
+            {
+                if (Socket::isReadyToWrite(1) == PollResultType::Error)
+                {
+                    errMsg = "Poll error during TLS handshake";
+                    close();
+                    return false;
+                }
+            }
+        } while (isMbedTLSRetryableHandshakeResult(res));
 
         if (res != 0)
         {
@@ -307,6 +524,16 @@ namespace ix
 
             errMsg = "error in handshake : ";
             errMsg += buf;
+
+            if (res == MBEDTLS_ERR_X509_CERT_VERIFY_FAILED)
+            {
+                char verifyBuf[512];
+                uint32_t flags = mbedtls_ssl_get_verify_result(&_ssl);
+
+                mbedtls_x509_crt_verify_info(verifyBuf, sizeof(verifyBuf), "  ! ", flags);
+                errMsg += " : ";
+                errMsg += verifyBuf;
+            }
 
             close();
             return false;
@@ -319,39 +546,56 @@ namespace ix
     {
         std::lock_guard<std::mutex> lock(_mutex);
 
-        mbedtls_ssl_free(&_ssl);
-        mbedtls_ssl_config_free(&_conf);
-#if MBEDTLS_VERSION_MAJOR < 4
-        mbedtls_ctr_drbg_free(&_ctr_drbg);
-        mbedtls_entropy_free(&_entropy);
-#endif
-        mbedtls_x509_crt_free(&_cacert);
-        mbedtls_x509_crt_free(&_cert);
-        mbedtls_pk_free(&_pkey);
-#if MBEDTLS_VERSION_MAJOR >= 4 || (MBEDTLS_VERSION_MAJOR == 3 && MBEDTLS_VERSION_MINOR >= 6)
-        mbedtls_psa_crypto_free();
-#endif
+        freeMBedTLSLocked();
 
         Socket::close();
     }
 
     ssize_t SocketMbedTLS::send(char* buf, size_t nbyte)
     {
-        std::lock_guard<std::mutex> lock(_mutex);
+        while (true)
+        {
+            ssize_t res;
+            {
+                std::lock_guard<std::mutex> lock(_mutex);
+                if (!_initialized)
+                {
+                    setSocketConnReset();
+                    return -1;
+                }
 
-        ssize_t res = mbedtls_ssl_write(&_ssl, (unsigned char*) buf, nbyte);
+                res = mbedtls_ssl_write(&_ssl, reinterpret_cast<const unsigned char*>(buf), nbyte);
+            }
 
-        if (res > 0)
-        {
-            return res;
-        }
-        else if (res == MBEDTLS_ERR_SSL_WANT_READ || res == MBEDTLS_ERR_SSL_WANT_WRITE)
-        {
-            errno = EWOULDBLOCK;
-            return -1;
-        }
-        else
-        {
+            if (res > 0 || (res == 0 && nbyte == 0))
+            {
+                return res;
+            }
+#ifdef MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET
+            if (res == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET)
+            {
+                continue;
+            }
+#endif
+#ifdef MBEDTLS_ERR_SSL_ASYNC_IN_PROGRESS
+            if (res == MBEDTLS_ERR_SSL_ASYNC_IN_PROGRESS)
+            {
+                continue;
+            }
+#endif
+#ifdef MBEDTLS_ERR_SSL_CRYPTO_IN_PROGRESS
+            if (res == MBEDTLS_ERR_SSL_CRYPTO_IN_PROGRESS)
+            {
+                continue;
+            }
+#endif
+            if (res == MBEDTLS_ERR_SSL_WANT_READ || res == MBEDTLS_ERR_SSL_WANT_WRITE)
+            {
+                setSocketWouldBlock();
+                return -1;
+            }
+
+            setSocketConnReset();
             return -1;
         }
     }
@@ -360,24 +604,53 @@ namespace ix
     {
         while (true)
         {
-            std::lock_guard<std::mutex> lock(_mutex);
+            ssize_t res;
+            {
+                std::lock_guard<std::mutex> lock(_mutex);
+                if (!_initialized)
+                {
+                    setSocketConnReset();
+                    return -1;
+                }
 
-            ssize_t res = mbedtls_ssl_read(&_ssl, (unsigned char*) buf, (int) nbyte);
+                res = mbedtls_ssl_read(&_ssl, reinterpret_cast<unsigned char*>(buf), nbyte);
+            }
 
             if (res > 0)
             {
                 return res;
             }
-
-            if (res == 0)
+#ifdef MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET
+            if (res == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET)
             {
-                errno = ECONNRESET;
+                continue;
+            }
+#endif
+#ifdef MBEDTLS_ERR_SSL_ASYNC_IN_PROGRESS
+            if (res == MBEDTLS_ERR_SSL_ASYNC_IN_PROGRESS)
+            {
+                continue;
+            }
+#endif
+#ifdef MBEDTLS_ERR_SSL_CRYPTO_IN_PROGRESS
+            if (res == MBEDTLS_ERR_SSL_CRYPTO_IN_PROGRESS)
+            {
+                continue;
+            }
+#endif
+            if (res == 0 || res == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY)
+            {
+                setSocketConnReset();
+                return 0;
             }
 
             if (res == MBEDTLS_ERR_SSL_WANT_READ || res == MBEDTLS_ERR_SSL_WANT_WRITE)
             {
-                errno = EWOULDBLOCK;
+                setSocketWouldBlock();
+                return -1;
             }
+
+            setSocketConnReset();
             return -1;
         }
     }

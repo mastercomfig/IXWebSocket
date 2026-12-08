@@ -53,7 +53,7 @@ namespace ix
         bool isWakeUpFromPollSupported();
 
         PollResultType isReadyToWrite(int timeoutMs);
-        PollResultType isReadyToRead(int timeoutMs);
+        virtual PollResultType isReadyToRead(int timeoutMs);
 
         // Virtual methods
         virtual bool accept(std::string& errMsg);

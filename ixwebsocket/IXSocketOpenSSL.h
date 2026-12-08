@@ -25,6 +25,8 @@ namespace ix
         SocketOpenSSL(const SocketTLSOptions& tlsOptions, int fd = -1);
         ~SocketOpenSSL();
 
+        virtual PollResultType isReadyToRead(int timeoutMs) final;
+
         virtual bool accept(std::string& errMsg) final;
 
         virtual bool connect(const std::string& host,
